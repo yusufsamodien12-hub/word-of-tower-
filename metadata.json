@@ -1,0 +1,7 @@
+{
+  "name": "World26 - AI-Powered 3D Simulation",
+  "description": "An intelligent world-building simulation powered by Mistral AI via Cloudflare, featuring dynamic 3D environments and procedural generation.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}
