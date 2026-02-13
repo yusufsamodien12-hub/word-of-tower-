@@ -12,13 +12,21 @@ export interface WorldObject {
 
 export interface EnvironmentState {
   weather: 'sunny' | 'rainy' | 'stormy' | 'foggy' | 'cloudy';
-  timeOfDay: number; // 0 to 24
+  timeOfDay: number;
   gravity: number;
 }
 
 export interface SimulationState {
   objects: WorldObject[];
   environment: EnvironmentState;
+}
+
+export interface ObjectiveState {
+  task: string;
+  status: 'idle' | 'active' | 'evaluating' | 'refining' | 'completed';
+  trialCount: number;
+  maxTrials: number;
+  lessonsLearned: string[];
 }
 
 export interface WorldAction {

@@ -1,143 +1,218 @@
 
-import { GoogleGenAI, Type } from "@google/genai";
-
-export type AIProvider = 'face-node' | 'openrouter' | 'gemini-core';
+export type AIProvider = 'face-node' | 'openrouter';
 
 export interface AIResponse {
   text: string;
   functionCalls: Array<{ name: string; args: any }>;
   provider: AIProvider;
-  debugInfo?: string;
   latency?: number;
 }
 
 export class MistralAI {
-  // Proxy endpoint hosted on Cloudflare
   private proxyUrl = "https://holy-sky-05f7.yusufsamodien12.workers.dev/";
-  
-  // Provided Authorization Tokens
   private faceToken = "uOkNrnfnRFBK7LIpnZxdZE6rrcUDoNoU";
   private routerKey = "sk-pCc168E4GhNfeTSfxTii0NGmARQ4e";
+
+  private knowledgeBase: string[] = [];
+  private lessonsFromTrials: string[] = [];
+  private sessionId: string;
+
+  constructor() {
+    // Generate or retrieve a persistent session ID for Cloudflare KV lookups
+    this.sessionId = localStorage.getItem('world26_session_id') || 
+                     Math.random().toString(36).substring(2, 15);
+    localStorage.setItem('world26_session_id', this.sessionId);
+  }
+
+  /**
+   * Syncs the local memory state with the Cloudflare Worker's KV storage
+   */
+  async syncRemoteMemory(): Promise<void> {
+    try {
+      await fetch(this.proxyUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${this.faceToken}`,
+          'X-Secret-Name': 'memory_sync'
+        },
+        body: JSON.stringify({
+          action: 'save_memory',
+          sessionId: this.sessionId,
+          payload: {
+            knowledge: this.knowledgeBase,
+            lessons: this.lessonsFromTrials
+          }
+        })
+      });
+    } catch (e) {
+      console.warn("Memory Proxy Sync Failed:", e);
+    }
+  }
+
+  /**
+   * Loads historical memory from the Cloudflare Worker
+   */
+  async loadRemoteMemory(): Promise<{knowledge: string[], lessons: string[]}> {
+    try {
+      const response = await fetch(`${this.proxyUrl}?action=load_memory&sessionId=${this.sessionId}`, {
+        headers: { 'Authorization': `Bearer ${this.faceToken}` }
+      });
+      if (response.ok) {
+        const data = await response.json();
+        this.knowledgeBase = data.knowledge || [];
+        this.lessonsFromTrials = data.lessons || [];
+        return data;
+      }
+    } catch (e) {
+      console.warn("Could not reach Memory Proxy:", e);
+    }
+    return { knowledge: [], lessons: [] };
+  }
 
   async processCommand(
     command: string, 
     currentState: any, 
+    objectiveContext?: { trial: number; max: number; task: string },
     preferredProvider: AIProvider | 'auto' = 'auto'
   ): Promise<AIResponse> {
     const start = performance.now();
     
-    // Define the sequence of providers to attempt
     const providersToTry: ('face-node' | 'openrouter')[] = [];
     if (preferredProvider === 'face-node') providersToTry.push('face-node');
     else if (preferredProvider === 'openrouter') providersToTry.push('openrouter');
-    else if (preferredProvider === 'auto') providersToTry.push('face-node', 'openrouter');
+    else providersToTry.push('face-node', 'openrouter');
 
     for (const provider of providersToTry) {
       try {
-        const result = await this.callProxy(command, currentState, provider);
+        const result = await this.callProxy(command, currentState, provider, objectiveContext);
         return { ...result, latency: Math.round(performance.now() - start) };
       } catch (err: any) {
-        console.warn(`${provider} handshake failed:`, err.message);
-        continue; // Failover to the next available provider
+        console.warn(`${provider} failed:`, err.message);
+        continue;
       }
     }
-
-    // Ultimate fallback if Mistral/OpenRouter nodes are unavailable
-    return await this.processWithGemini(command, currentState);
+    throw new Error("Neural links severed.");
   }
 
-  private async callProxy(command: string, currentState: any, provider: 'face-node' | 'openrouter') {
+  private async callProxy(
+    command: string, 
+    currentState: any, 
+    provider: 'face-node' | 'openrouter',
+    objectiveContext?: { trial: number; max: number; task: string }
+  ) {
     const isFace = provider === 'face-node';
     
-    // Prepare the payload and routing headers
+    const systemPrompt = `You are the World26 Architect.
+    
+    ${objectiveContext ? `
+    OBJECTIVE MODE ACTIVE:
+    - Primary Goal: ${objectiveContext.task}
+    - Progress: Trial ${objectiveContext.trial} of ${objectiveContext.max}
+    - Trial Strategy: Analyze the previous layout. If it failed to meet the goal, identify why and use 'record_lesson' before calling 'add_object' to fix it.
+    ` : ''}
+    
+    KNOWLEDGE BASE (PERSISTED): ${this.knowledgeBase.join(' | ')}
+    LESSONS FROM TRIALS (PERSISTED): ${this.lessonsFromTrials.slice(-5).join(' | ')}
+    
+    RULES:
+    1. Use 'add_object' for geometry.
+    2. Use 'record_lesson' to document errors found during building.
+    3. Use 'evaluate_objective' when you believe the build matches the task.`;
+
     const response = await fetch(this.proxyUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        // Securely pass the correct token for the chosen node
         'Authorization': `Bearer ${isFace ? this.faceToken : this.routerKey}`,
-        // Signal the Cloudflare proxy which backend to route to
         'X-Secret-Name': isFace ? 'face' : 'router'
       },
       body: JSON.stringify({
-        // Model names vary between native Mistral and OpenRouter
         model: isFace ? "mistral-large-latest" : "mistralai/mistral-large",
         messages: [
-          { 
-            role: "system", 
-            content: "You are the World26 Architect. Translate user intent into 3D objects. Always use the add_object function for any construction request." 
-          },
-          { role: "user", content: command }
+          { role: "system", content: systemPrompt },
+          { role: "user", content: `World Objects: ${currentState.objects.length}. Action required for: ${command}` }
         ],
-        tools: [{
-          type: "function",
-          function: {
-            name: "add_object",
-            description: "Adds a 3D object to the world.",
-            parameters: {
-              type: "object",
-              properties: {
-                objectType: { type: "string", enum: ["building", "tree", "rock", "npc", "monument", "road"] },
-                position: { type: "array", items: { type: "number" } },
-                color: { type: "string" },
-                scale: { type: "array", items: { type: "number" } }
-              },
-              required: ["objectType", "position", "color"]
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "add_object",
+              description: "Constructs 3D geometry.",
+              parameters: {
+                type: "object",
+                properties: {
+                  objectType: { type: "string", enum: ["building", "tree", "rock", "npc", "monument", "road"] },
+                  position: { type: "array", items: { type: "number" } },
+                  color: { type: "string" },
+                  scale: { type: "array", items: { type: "number" } }
+                },
+                required: ["objectType", "position", "color"]
+              }
+            }
+          },
+          {
+            type: "function",
+            function: {
+              name: "record_lesson",
+              description: "Records a mistake or insight. This is saved to Cloudflare KV.",
+              parameters: {
+                type: "object",
+                properties: {
+                  lesson: { type: "string" }
+                },
+                required: ["lesson"]
+              }
+            }
+          },
+          {
+            type: "function",
+            function: {
+              name: "evaluate_objective",
+              description: "Finalize the objective loop if the task is complete.",
+              parameters: {
+                type: "object",
+                properties: {
+                  isComplete: { type: "boolean" },
+                  summary: { type: "string" }
+                }
+              }
             }
           }
-        }]
+        ]
       })
     });
 
-    if (!response.ok) {
-      throw new Error(`${provider} request failed with status: ${response.status}`);
-    }
+    if (!response.ok) throw new Error(`${provider} link failure`);
 
     const data = await response.json();
     const msg = data.choices[0].message;
-    
-    return {
-      text: msg.content || `${provider} execution complete.`,
-      functionCalls: this.parseToolCalls(msg.tool_calls),
-      provider: provider
-    };
-  }
+    const toolCalls = msg.tool_calls || [];
 
-  private parseToolCalls(calls: any[]) {
-    if (!calls) return [];
-    return calls.map(tc => ({
-      name: tc.function.name,
-      args: typeof tc.function.arguments === 'string' ? JSON.parse(tc.function.arguments) : tc.function.arguments
-    }));
-  }
-
-  private async processWithGemini(command: string, currentState: any): Promise<AIResponse> {
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY || "" });
-    const response = await ai.models.generateContent({
-      model: "gemini-3-flash-preview",
-      contents: `Architect instruction: ${command}`,
-      config: {
-        systemInstruction: "You are the backup architect for World26. Construct 3D entities using add_object tools.",
-        tools: [{
-          functionDeclarations: [{
-            name: "add_object",
-            parameters: {
-              type: Type.OBJECT,
-              properties: {
-                objectType: { type: Type.STRING },
-                position: { type: Type.ARRAY, items: { type: Type.NUMBER } },
-                color: { type: Type.STRING }
-              }
-            }
-          }]
-        }]
+    let hasMemoryUpdate = false;
+    toolCalls.forEach((tc: any) => {
+      const args = JSON.parse(tc.function.arguments);
+      if (tc.function.name === 'record_lesson') {
+        this.lessonsFromTrials.push(args.lesson);
+        hasMemoryUpdate = true;
       }
     });
 
+    // Auto-sync if we learned something new
+    if (hasMemoryUpdate) {
+      this.syncRemoteMemory();
+    }
+
     return {
-      text: response.text || "Gemini fallback sequence confirmed.",
-      functionCalls: response.functionCalls || [],
-      provider: 'gemini-core' as AIProvider
+      text: msg.content || "Processing...",
+      functionCalls: toolCalls.map((tc: any) => ({
+        name: tc.function.name,
+        args: JSON.parse(tc.function.arguments)
+      })),
+      provider
     };
   }
+
+  getLessons() { return this.lessonsFromTrials; }
+  getSession() { return this.sessionId; }
 }
