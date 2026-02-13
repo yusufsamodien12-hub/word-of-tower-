@@ -1,6 +1,6 @@
 {
-  "name": "World26 - AI-Powered 3D Simulation",
-  "description": "An intelligent world-building simulation powered by Mistral AI via Cloudflare, featuring dynamic 3D environments and procedural generation.",
+  "name": "World26 - Gemini-Powered 3D Simulation",
+  "description": "An intelligent world-building simulation powered by Gemini 3 Pro, featuring real-time voice architecture and persistent neural storage.",
   "requestFramePermissions": [
     "microphone"
   ]

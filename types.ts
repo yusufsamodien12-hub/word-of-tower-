@@ -27,6 +27,7 @@ export interface ObjectiveState {
   trialCount: number;
   maxTrials: number;
   lessonsLearned: string[];
+  isContinuous: boolean;
 }
 
 export interface WorldAction {

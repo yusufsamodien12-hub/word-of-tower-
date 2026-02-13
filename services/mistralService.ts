@@ -13,82 +13,25 @@ export class MistralAI {
   private faceToken = "uOkNrnfnRFBK7LIpnZxdZE6rrcUDoNoU";
   private routerKey = "sk-pCc168E4GhNfeTSfxTii0NGmARQ4e";
 
-  private knowledgeBase: string[] = [];
-  private lessonsFromTrials: string[] = [];
-  private sessionId: string;
-
-  constructor() {
-    // Generate or retrieve a persistent session ID for Cloudflare KV lookups
-    this.sessionId = localStorage.getItem('world26_session_id') || 
-                     Math.random().toString(36).substring(2, 15);
-    localStorage.setItem('world26_session_id', this.sessionId);
-  }
-
-  /**
-   * Syncs the local memory state with the Cloudflare Worker's KV storage
-   */
-  async syncRemoteMemory(): Promise<void> {
-    try {
-      await fetch(this.proxyUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${this.faceToken}`,
-          'X-Secret-Name': 'memory_sync'
-        },
-        body: JSON.stringify({
-          action: 'save_memory',
-          sessionId: this.sessionId,
-          payload: {
-            knowledge: this.knowledgeBase,
-            lessons: this.lessonsFromTrials
-          }
-        })
-      });
-    } catch (e) {
-      console.warn("Memory Proxy Sync Failed:", e);
-    }
-  }
-
-  /**
-   * Loads historical memory from the Cloudflare Worker
-   */
-  async loadRemoteMemory(): Promise<{knowledge: string[], lessons: string[]}> {
-    try {
-      const response = await fetch(`${this.proxyUrl}?action=load_memory&sessionId=${this.sessionId}`, {
-        headers: { 'Authorization': `Bearer ${this.faceToken}` }
-      });
-      if (response.ok) {
-        const data = await response.json();
-        this.knowledgeBase = data.knowledge || [];
-        this.lessonsFromTrials = data.lessons || [];
-        return data;
-      }
-    } catch (e) {
-      console.warn("Could not reach Memory Proxy:", e);
-    }
-    return { knowledge: [], lessons: [] };
-  }
-
   async processCommand(
     command: string, 
     currentState: any, 
+    memoryContext: { lessons: string[], knowledge: string[] },
     objectiveContext?: { trial: number; max: number; task: string },
     preferredProvider: AIProvider | 'auto' = 'auto'
   ): Promise<AIResponse> {
     const start = performance.now();
     
-    const providersToTry: ('face-node' | 'openrouter')[] = [];
-    if (preferredProvider === 'face-node') providersToTry.push('face-node');
-    else if (preferredProvider === 'openrouter') providersToTry.push('openrouter');
-    else providersToTry.push('face-node', 'openrouter');
+    const providersToTry: AIProvider[] = preferredProvider === 'auto' 
+      ? ['face-node', 'openrouter'] 
+      : [preferredProvider];
 
     for (const provider of providersToTry) {
       try {
-        const result = await this.callProxy(command, currentState, provider, objectiveContext);
+        const result = await this.callProxy(command, currentState, provider, memoryContext, objectiveContext);
         return { ...result, latency: Math.round(performance.now() - start) };
       } catch (err: any) {
-        console.warn(`${provider} failed:`, err.message);
+        console.warn(`${provider} link failed:`, err.message);
         continue;
       }
     }
@@ -98,7 +41,8 @@ export class MistralAI {
   private async callProxy(
     command: string, 
     currentState: any, 
-    provider: 'face-node' | 'openrouter',
+    provider: AIProvider,
+    memoryContext: { lessons: string[], knowledge: string[] },
     objectiveContext?: { trial: number; max: number; task: string }
   ) {
     const isFace = provider === 'face-node';
@@ -109,16 +53,17 @@ export class MistralAI {
     OBJECTIVE MODE ACTIVE:
     - Primary Goal: ${objectiveContext.task}
     - Progress: Trial ${objectiveContext.trial} of ${objectiveContext.max}
-    - Trial Strategy: Analyze the previous layout. If it failed to meet the goal, identify why and use 'record_lesson' before calling 'add_object' to fix it.
+    - Strategy: Review lessons from previous trials to improve the build.
     ` : ''}
     
-    KNOWLEDGE BASE (PERSISTED): ${this.knowledgeBase.join(' | ')}
-    LESSONS FROM TRIALS (PERSISTED): ${this.lessonsFromTrials.slice(-5).join(' | ')}
+    NEURAL MEMORY (From Cloudflare Storage):
+    - Lessons: ${memoryContext.lessons.slice(-8).join(' | ') || 'None yet.'}
+    - Knowledge: ${memoryContext.knowledge.join(' | ') || 'None yet.'}
     
-    RULES:
-    1. Use 'add_object' for geometry.
-    2. Use 'record_lesson' to document errors found during building.
-    3. Use 'evaluate_objective' when you believe the build matches the task.`;
+    TOOLS:
+    - add_object: Place geometry.
+    - record_lesson: Log a mistake to be saved to Neural Storage.
+    - evaluate_objective: Complete the current loop.`;
 
     const response = await fetch(this.proxyUrl, {
       method: 'POST',
@@ -131,14 +76,14 @@ export class MistralAI {
         model: isFace ? "mistral-large-latest" : "mistralai/mistral-large",
         messages: [
           { role: "system", content: systemPrompt },
-          { role: "user", content: `World Objects: ${currentState.objects.length}. Action required for: ${command}` }
+          { role: "user", content: `World Objects: ${currentState.objects.length}. Task: ${command}` }
         ],
         tools: [
           {
             type: "function",
             function: {
               name: "add_object",
-              description: "Constructs 3D geometry.",
+              description: "Adds 3D geometry.",
               parameters: {
                 type: "object",
                 properties: {
@@ -155,12 +100,10 @@ export class MistralAI {
             type: "function",
             function: {
               name: "record_lesson",
-              description: "Records a mistake or insight. This is saved to Cloudflare KV.",
+              description: "Saves a finding to Neural Storage Proxy.",
               parameters: {
                 type: "object",
-                properties: {
-                  lesson: { type: "string" }
-                },
+                properties: { lesson: { type: "string" } },
                 required: ["lesson"]
               }
             }
@@ -169,7 +112,7 @@ export class MistralAI {
             type: "function",
             function: {
               name: "evaluate_objective",
-              description: "Finalize the objective loop if the task is complete.",
+              description: "Completes the objective loop.",
               parameters: {
                 type: "object",
                 properties: {
@@ -183,28 +126,14 @@ export class MistralAI {
       })
     });
 
-    if (!response.ok) throw new Error(`${provider} link failure`);
+    if (!response.ok) throw new Error(`${provider} failed`);
 
     const data = await response.json();
     const msg = data.choices[0].message;
     const toolCalls = msg.tool_calls || [];
 
-    let hasMemoryUpdate = false;
-    toolCalls.forEach((tc: any) => {
-      const args = JSON.parse(tc.function.arguments);
-      if (tc.function.name === 'record_lesson') {
-        this.lessonsFromTrials.push(args.lesson);
-        hasMemoryUpdate = true;
-      }
-    });
-
-    // Auto-sync if we learned something new
-    if (hasMemoryUpdate) {
-      this.syncRemoteMemory();
-    }
-
     return {
-      text: msg.content || "Processing...",
+      text: msg.content || "Construction phase active.",
       functionCalls: toolCalls.map((tc: any) => ({
         name: tc.function.name,
         args: JSON.parse(tc.function.arguments)
@@ -212,7 +141,4 @@ export class MistralAI {
       provider
     };
   }
-
-  getLessons() { return this.lessonsFromTrials; }
-  getSession() { return this.sessionId; }
 }

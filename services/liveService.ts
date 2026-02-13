@@ -2,22 +2,22 @@
 import { GoogleGenAI, LiveServerMessage, Modality, Blob, Type } from '@google/genai';
 
 export class LiveArchitect {
-  private ai: any;
   private session: any;
   private audioContext: AudioContext | null = null;
   private nextStartTime = 0;
   private sources: Set<AudioBufferSourceNode> = new Set();
 
-  constructor() {
-    this.ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
-  }
+  constructor() {}
 
   async connect(onCommand: (name: string, args: any) => void, onTranscript: (text: string) => void) {
+    // Creating a new GoogleGenAI instance right before connecting ensures updated API key usage.
+    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    
     this.audioContext = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
     const inputCtx = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
 
-    const sessionPromise = this.ai.live.connect({
+    const sessionPromise = ai.live.connect({
       model: 'gemini-2.5-flash-native-audio-preview-12-2025',
       callbacks: {
         onopen: () => {
@@ -33,6 +33,15 @@ export class LiveArchitect {
           scriptProcessor.connect(inputCtx.destination);
         },
         onmessage: async (message: LiveServerMessage) => {
+          // Handle model interruption
+          if (message.serverContent?.interrupted) {
+            for (const source of this.sources.values()) {
+              source.stop();
+              this.sources.delete(source);
+            }
+            this.nextStartTime = 0;
+          }
+
           if (message.toolCall) {
             for (const fc of message.toolCall.functionCalls) {
               onCommand(fc.name, fc.args);
@@ -50,6 +59,11 @@ export class LiveArchitect {
             const source = this.audioContext.createBufferSource();
             source.buffer = audioBuffer;
             source.connect(this.audioContext.destination);
+            
+            source.addEventListener('ended', () => {
+              this.sources.delete(source);
+            });
+
             source.start(this.nextStartTime);
             this.nextStartTime += audioBuffer.duration;
             this.sources.add(source);
@@ -58,10 +72,21 @@ export class LiveArchitect {
           if (message.serverContent?.outputTranscription) {
             onTranscript(message.serverContent.outputTranscription.text);
           }
-        }
+        },
+        // Mandatory error handling as per SDK guidelines.
+        onerror: (e: ErrorEvent) => {
+          console.debug('Live Architect Link Error:', e);
+        },
+        // Mandatory close handling as per SDK guidelines.
+        onclose: (e: CloseEvent) => {
+          console.debug('Live Architect Link Closed:', e);
+        },
       },
       config: {
         responseModalities: [Modality.AUDIO],
+        speechConfig: {
+          voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
+        },
         outputAudioTranscription: {},
         systemInstruction: "You are the World26 Architect. You build 3D worlds in real-time. Call tools like add_object and update_environment to shape the world as the user describes it. Be creative and descriptive.",
         tools: [{
@@ -102,10 +127,26 @@ export class LiveArchitect {
     return { data: this.encode(new Uint8Array(int16.buffer)), mimeType: 'audio/pcm;rate=16000' };
   }
 
-  // Manual base64 decoding as per SDK guidelines.
-  private decode(base64: string) { return new Uint8Array(atob(base64).split('').map(c => c.charCodeAt(0))); }
-  // Manual base64 encoding as per SDK guidelines.
-  private encode(bytes: Uint8Array) { return btoa(Array.from(bytes).map(b => String.fromCharCode(b)).join('')); }
+  // Optimized manual base64 decoding following the @google/genai guidelines.
+  private decode(base64: string) {
+    const binaryString = atob(base64);
+    const len = binaryString.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = binaryString.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  // Optimized manual base64 encoding following the @google/genai guidelines.
+  private encode(bytes: Uint8Array) {
+    let binary = '';
+    const len = bytes.byteLength;
+    for (let i = 0; i < len; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
+  }
 
   private async decodeAudioData(data: Uint8Array, ctx: AudioContext, sampleRate: number, numChannels: number): Promise<AudioBuffer> {
     const dataInt16 = new Int16Array(data.buffer);
@@ -120,7 +161,9 @@ export class LiveArchitect {
 
   stop() {
     this.session?.close();
-    this.sources.forEach(s => s.stop());
+    this.sources.forEach(s => {
+      try { s.stop(); } catch(e) {}
+    });
     this.sources.clear();
   }
 }

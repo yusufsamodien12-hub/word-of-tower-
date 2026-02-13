@@ -1,9 +1,23 @@
 
 import React, { useRef, useMemo } from 'react';
-import { Canvas, useFrame } from '@react-three/fiber';
-import { OrbitControls, Stars, Sky, ContactShadows, Environment, Text, Float, Points, PointMaterial } from '@react-three/drei';
+import { Canvas, useFrame, ThreeElements } from '@react-three/fiber';
+import { OrbitControls, Stars, Sky, ContactShadows, Environment, Points, PointMaterial } from '@react-three/drei';
 import * as THREE from 'three';
 import { WorldObject, SimulationState } from '../types';
+
+// Fix JSX intrinsic element errors by augmenting the global JSX namespace.
+// We augment both JSX and React.JSX to ensure compatibility with various TypeScript/React configurations
+// and ensure that Three.js specific tags like <mesh /> and <boxGeometry /> are recognized.
+declare global {
+  namespace JSX {
+    interface IntrinsicElements extends ThreeElements {}
+  }
+  namespace React {
+    namespace JSX {
+      interface IntrinsicElements extends ThreeElements {}
+    }
+  }
+}
 
 const WeatherSystem: React.FC<{ type: string }> = ({ type }) => {
   const points = useRef<THREE.Points>(null);
